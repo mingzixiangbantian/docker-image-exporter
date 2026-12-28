@@ -18,7 +18,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Pull and Save Multiple Images
+      - name: Pull, Save and Split Images
         run: |
           set -e
           IMGS="${{ github.event.inputs.images }}"
@@ -35,14 +35,16 @@ jobs:
           done
 
           ARCHIVE="images-${TAG}.tar.gz"
-          echo "=== Saving to $ARCHIVE ==="
-          docker save $PULL_LIST | gzip > "$ARCHIVE"
+          echo "=== Saving and splitting $ARCHIVE (max 1900M per part) ==="
+          # 直接流式压缩并切分，省磁盘空间
+          docker save $PULL_LIST | gzip | split -b 1900M - "${ARCHIVE}.part-"
 
-          echo "ARCHIVE=$ARCHIVE" >> $GITHUB_ENV
+          ls -lh "${ARCHIVE}.part-"*
           echo "TAG_NAME=$TAG" >> $GITHUB_ENV
+          echo "ARCHIVE_PREFIX=${ARCHIVE}.part-" >> $GITHUB_ENV
 
       - name: Upload to Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.TAG_NAME }}
-          files: ${{ env.ARCHIVE }}
+          files: ${{ env.ARCHIVE_PREFIX }}*
