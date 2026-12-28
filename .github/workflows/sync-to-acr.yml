@@ -1,0 +1,39 @@
+name: Sync Images to Aliyun ACR
+on:
+  workflow_dispatch:
+    inputs:
+      images:
+        description: '多个镜像名用空格分隔'
+        required: true
+        type: string
+      namespace:
+        description: '阿里云 ACR 命名空间'
+        required: true
+        type: string
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Login to Aliyun ACR
+        run: |
+          echo "${{ secrets.ALIYUN_PWD }}" | docker login "${{ secrets.ALIYUN_REGISTRY }}" -u "${{ secrets.ALIYUN_USER }}" --password-stdin
+
+      - name: Pull, Retag and Push to ACR
+        run: |
+          set -e
+          IMGS="${{ github.event.inputs.images }}"
+          NS="${{ github.event.inputs.namespace }}"
+          ACR="${{ secrets.ALIYUN_REGISTRY }}"
+
+          for src in $IMGS; do
+            echo "=== Syncing: $src ==="
+            # 提取镜像最后一段（如 vulnerability-tests:latest）
+            name_tag="${src##*/}"
+            dst="${ACR}/${NS}/${name_tag}"
+
+            docker pull --platform linux/amd64 "$src"
+            docker tag "$src" "$dst"
+            docker push "$dst"
+            echo "OK: $src -> $dst"
+          done
