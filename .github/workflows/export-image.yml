@@ -1,10 +1,15 @@
-name: Export Docker Image to Tar
+name: Export Docker Images to Tar
 on:
   workflow_dispatch:
     inputs:
-      image:
-        description: '输入完整镜像名（如 registry.community.greenbone.net/community/openvas-scanner:stable）'
+      images:
+        description: '多个镜像名用空格分隔'
         required: true
+        type: string
+      release_tag:
+        description: '自定义 Release 标签名（可选，留空自动生成）'
+        required: false
+        default: ''
         type: string
 
 jobs:
@@ -13,17 +18,31 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Pull and Save Image
+      - name: Pull and Save Multiple Images
         run: |
-          IMG="${{ github.event.inputs.image }}"
-          SAFE_NAME=$(echo "$IMG" | sed 's|/|_|g; s|:|_|g')
-          docker pull "$IMG"
-          docker save "$IMG" | gzip > "${SAFE_NAME}.tar.gz"
-          echo "FILE_NAME=${SAFE_NAME}.tar.gz" >> $GITHUB_ENV
-          echo "TAG_NAME=img-$(date +%Y%m%d%H%M%S)" >> $GITHUB_ENV
+          set -e
+          IMGS="${{ github.event.inputs.images }}"
+          TAG="${{ github.event.inputs.release_tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="batch-$(date +%Y%m%d%H%M%S)"
+          fi
+
+          PULL_LIST=""
+          for img in $IMGS; do
+            echo "=== Pulling: $img ==="
+            docker pull --platform linux/amd64 "$img"
+            PULL_LIST="$PULL_LIST $img"
+          done
+
+          ARCHIVE="images-${TAG}.tar.gz"
+          echo "=== Saving to $ARCHIVE ==="
+          docker save $PULL_LIST | gzip > "$ARCHIVE"
+
+          echo "ARCHIVE=$ARCHIVE" >> $GITHUB_ENV
+          echo "TAG_NAME=$TAG" >> $GITHUB_ENV
 
       - name: Upload to Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.TAG_NAME }}
-          files: ${{ env.FILE_NAME }}
+          files: ${{ env.ARCHIVE }}
