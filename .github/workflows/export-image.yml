@@ -1,0 +1,29 @@
+name: Export Docker Image to Tar
+on:
+  workflow_dispatch:
+    inputs:
+      image:
+        description: '输入完整镜像名（如 registry.community.greenbone.net/community/openvas-scanner:stable）'
+        required: true
+        type: string
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Pull and Save Image
+        run: |
+          IMG="${{ github.event.inputs.image }}"
+          SAFE_NAME=$(echo "$IMG" | sed 's|/|_|g; s|:|_|g')
+          docker pull "$IMG"
+          docker save "$IMG" | gzip > "${SAFE_NAME}.tar.gz"
+          echo "FILE_NAME=${SAFE_NAME}.tar.gz" >> $GITHUB_ENV
+          echo "TAG_NAME=img-$(date +%Y%m%d%H%M%S)" >> $GITHUB_ENV
+
+      - name: Upload to Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG_NAME }}
+          files: ${{ env.FILE_NAME }}
