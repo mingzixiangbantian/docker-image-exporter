@@ -25,7 +25,7 @@ jobs:
   bundle:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 55
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -66,10 +66,10 @@ jobs:
           tag=${SRC##*:}
           media=application/vnd.aquasec.trivy.db.layer.v1.tar+gzip
           if [[ "$tag" == 1 ]]; then media=application/vnd.aquasec.trivy.javadb.layer.v1.tar+gzip; fi
-          skopeo inspect --raw "docker://$SRC" > upstream
+          skopeo --command-timeout 5m inspect --retry-times 5 --raw "docker://$SRC" > upstream
           jq -e --arg media "$media" '(.layers|length)==1 and .layers[0].mediaType==$media' upstream >/dev/null
           digest="sha256:$(sha256sum upstream | cut -d' ' -f1)"
-          skopeo copy --retry-times 3 --preserve-digests "docker://${SRC%:*}@$digest" "oci:oci:$tag"
+          skopeo --command-timeout 8m copy --retry-times 5 --preserve-digests "docker://${SRC%:*}@$digest" "oci:oci:$tag"
           cmp upstream "oci/blobs/sha256/${digest#sha256:}"
           jq -e --arg digest "$digest" '.manifests[0].digest==$digest' oci/index.json >/dev/null
           created=$(jq -r '.annotations["org.opencontainers.image.created"] // empty' upstream)
