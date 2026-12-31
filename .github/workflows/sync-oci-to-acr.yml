@@ -1,0 +1,47 @@
+name: Sync OCI Artifacts to Aliyun ACR
+
+on:
+  workflow_dispatch:
+    inputs:
+      artifacts:
+        description: "多个 OCI 制品地址用空格分隔（如 public.ecr.aws/aquasecurity/trivy-db:2）"
+        required: true
+        type: string
+      namespace:
+        description: "阿里云 ACR 命名空间"
+        required: true
+        default: "umiair-yang"
+        type: string
+  schedule:
+    # 每日北京时间 02:00 (UTC 18:00) 自动同步 Trivy 主库与 Java 库到国内 ACR
+    - cron: "0 18 * * *"
+
+jobs:
+  sync-oci:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install ORAS CLI
+        uses: oras-project/setup-oras@v1
+        with:
+          version: "1.2.2"
+
+      - name: Login to Aliyun ACR (ORAS)
+        run: |
+          echo "${{ secrets.ALIYUN_PWD }}" | oras login "${{ secrets.ALIYUN_REGISTRY }}" -u "${{ secrets.ALIYUN_USER }}" --password-stdin
+
+      - name: Copy OCI Artifacts to Aliyun ACR
+        env:
+          INPUT_ARTIFACTS: ${{ github.event.inputs.artifacts }}
+          INPUT_NS: ${{ github.event.inputs.namespace }}
+          ACR: ${{ secrets.ALIYUN_REGISTRY }}
+        run: |
+          set -euo pipefail
+          ARTIFACTS="${INPUT_ARTIFACTS:-public.ecr.aws/aquasecurity/trivy-db:2 public.ecr.aws/aquasecurity/trivy-java-db:1}"
+          NS="${INPUT_NS:-umiair-yang}"
+          for src in $ARTIFACTS; do
+            name_tag="${src##*/}"
+            dst="${ACR}/${NS}/${name_tag}"
+            echo "=== ORAS copy: ${src} -> ${dst} ==="
+            oras copy --from-oci-layout=false "${src}" "${dst}" 2>&1 || oras copy "${src}" "${dst}"
+            echo "OK: ${dst}"
+          done
