@@ -25,7 +25,7 @@ jobs:
   bundle:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 55
     strategy:
       fail-fast: false
       matrix:
@@ -83,7 +83,8 @@ jobs:
           echo 'FROM scratch' > Dockerfile
           for part in parts/part-*; do printf 'COPY %s /%s\n' "$part" "$part" >> Dockerfile; done
           echo "OCI_DIGEST=$digest" >> "$GITHUB_ENV"
-          echo "OCI_CREATED=$(date -u -d "${created:-now}" +%FT%TZ)" >> "$GITHUB_ENV"
+          [[ -n "$created" ]] || { echo "::error::Missing OCI creation time"; exit 1; }
+          echo "OCI_CREATED=$(date -u -d "$created" +%FT%TZ)" >> "$GITHUB_ENV"
       - name: Push standard Docker transport image
         if: steps.select.outputs.selected == 'true'
         env:
@@ -102,8 +103,20 @@ jobs:
           name=${SRC##*/}
           dest="$ACR/$NS/${name%:*}-oci-bundle:${name##*:}"
           printf '*\n!parts/\n!parts/*\n!Dockerfile\n' > .dockerignore
-          docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
-            --label "sec.oci.digest=$OCI_DIGEST" --label "sec.oci.created=$OCI_CREATED" \
-            --label "sec.oci.source=$SRC" --tag "$dest" --progress=plain \
-            --output type=image,push=true,oci-mediatypes=false .
-          echo "Published $name bundle for $OCI_DIGEST"
+          # Retry transient cross-region registry stalls without exporting a different source.
+          limit=12m
+          if [[ "$name" == trivy-db:2 ]]; then limit=4m; fi
+          for attempt in 1 2 3; do
+            echo "Publishing $name (attempt $attempt/3, timeout $limit)"
+            if timeout -k 30s "$limit" docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
+              --label "sec.oci.digest=$OCI_DIGEST" --label "sec.oci.created=$OCI_CREATED" \
+              --label "sec.oci.source=$SRC" --tag "$dest" --progress=plain \
+              --output type=image,push=true,oci-mediatypes=false .; then
+              echo "Published $name bundle for $OCI_DIGEST"
+              exit 0
+            fi
+            echo "::warning::Upload attempt $attempt failed for $name"
+            if [[ $attempt != 3 ]]; then sleep $((attempt * 15)); fi
+          done
+          echo "::error::Failed to publish $name"
+          exit 1
