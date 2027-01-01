@@ -1,0 +1,88 @@
+name: Weekly rule sources
+on:
+  schedule:
+    # 02:00 Asia/Shanghai every Saturday
+    - cron: "0 18 * * 5"
+  workflow_dispatch:
+    inputs:
+      templates_tag:
+        description: "Optional stable nuclei-templates tag (vX.Y.Z)"
+        required: false
+        type: string
+
+permissions: {}
+concurrency:
+  group: weekly-rule-sources
+  cancel-in-progress: false
+
+jobs:
+  relay:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      ACR: registry.cn-hangzhou.aliyuncs.com
+      NS: umiair-yang
+      BASE_IMAGE: ${{ vars.NUCLEI_BASE_IMAGE }}
+      REQUESTED_TAG: ${{ inputs.templates_tag }}
+    steps:
+      - name: Verify base and sync template image and seven feeds
+        env:
+          ACR_USER: ${{ secrets.ALIYUN_USER }}
+          ACR_PASSWORD: ${{ secrets.ALIYUN_PWD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +x
+          WORK=$(mktemp -d "$RUNNER_TEMP/weekly-rules.XXXXXX")
+          export DOCKER_CONFIG="$WORK/docker-config"
+          mkdir -m 700 "$DOCKER_CONFIG"
+          trap 'docker logout "$ACR" >/dev/null 2>&1 || true; rm -rf "$WORK"' EXIT
+
+          [[ "$BASE_IMAGE" =~ ^[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}$ ]]
+          printf '%s' "$ACR_PASSWORD" | docker login "$ACR" -u "$ACR_USER" --password-stdin
+          unset ACR_PASSWORD ACR_USER
+
+          docker pull --platform linux/amd64 "$BASE_IMAGE"
+          docker run --rm --network none --entrypoint /bin/sh "$BASE_IMAGE" \
+            -ec 'command -v cp >/dev/null && test ! -e /opt/nuclei-templates'
+
+          tag="$REQUESTED_TAG"
+          if [[ -z "$tag" ]]; then
+            tag=$(curl -fsSL --retry 3 https://api.github.com/repos/projectdiscovery/nuclei-templates/releases/latest |
+              jq -er 'select(.draft == false and .prerelease == false) | .tag_name')
+          fi
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+
+          cd "$WORK"
+          git init -q templates
+          git -C templates remote add origin https://github.com/projectdiscovery/nuclei-templates.git
+          dirs=(http/cves http/exposures http/misconfiguration http/technologies ssl helpers)
+          git -C templates sparse-checkout set --cone "${dirs[@]}"
+          git -C templates fetch -q --depth=1 --filter=blob:none origin "refs/tags/$tag"
+          git -C templates checkout -q --detach FETCH_HEAD
+
+          mkdir -p build/templates
+          (cd templates && cp -R --parents "${dirs[@]}" ../build/templates/)
+          test -z "$(find build/templates -type l -print -quit)"
+          chmod -R a+rX build/templates
+          count=$(find build/templates -type f -name '*.yaml' -printf . | wc -c)
+          test "$count" -ge 100
+          printf 'tag=%s revision=%s yaml=%d\n' "$tag" "$(git -C templates rev-parse HEAD)" "$count"
+
+          printf 'FROM %s\nCOPY templates/ /opt/nuclei-templates/\n' "$BASE_IMAGE" > build/Dockerfile
+          image="$ACR/$NS/nuclei-templates"
+          docker build --platform linux/amd64 --network=none -t "$image:$tag" -t "$image:approved" build
+
+          feeds=(report-formats data-objects notus-data dfn-cert-data cert-bund-data scap-data vulnerability-tests)
+          for feed in "${feeds[@]}"; do
+            src="registry.community.greenbone.net/community/$feed:latest"
+            docker pull --platform linux/amd64 "$src"
+            docker tag "$src" "$ACR/$NS/$feed:latest"
+          done
+
+          for feed in "${feeds[@]}"; do
+            docker push "$ACR/$NS/$feed:latest"
+          done
+          docker push "$image:$tag"
+          docker push "$image:approved"
