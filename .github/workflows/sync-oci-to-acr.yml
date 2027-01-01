@@ -94,16 +94,32 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          set +x
           cd "$WORK"
           export DOCKER_CONFIG="$WORK/docker-config"
           mkdir -m 700 "$DOCKER_CONFIG"
-          trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+          err=$(mktemp)
+          trap 'rm -rf "$DOCKER_CONFIG" "$err"' EXIT
           printf '%s' "$ACR_PASSWORD" | docker login "$ACR" -u "$ACR_USER" --password-stdin
           unset ACR_PASSWORD ACR_USER
           name=${SRC##*/}
           dest="$ACR/$NS/${name%:*}-oci-bundle:${name##*:}"
+          if config=$(skopeo inspect --authfile "$DOCKER_CONFIG/config.json" --config "docker://$dest" 2>"$err"); then
+            labels=$(jq -ce '.config.Labels // {}' <<<"$config")
+          elif [[ ${ALLOW_FIRST_PUBLISH:-false} == true ]] && grep -Eiq 'MANIFEST_UNKNOWN|manifest unknown' "$err"; then
+            labels='{}'
+          else
+            echo "::error::ACR inspection failed"
+            exit 1
+          fi
+          unset config
+          if jq -e --arg s "$SRC" --arg d "$OCI_DIGEST" --arg t "$OCI_CREATED" \
+            '.["sec.oci.source"]==$s and .["sec.oci.digest"]==$d and .["sec.oci.created"]==$t' \
+            <<<"$labels" >/dev/null; then
+            echo "up_to_date: $name ($OCI_DIGEST)"
+            exit 0
+          fi
           printf '*\n!parts/\n!parts/*\n!Dockerfile\n' > .dockerignore
-          # Retry transient cross-region registry stalls without exporting a different source.
           limit=12m
           if [[ "$name" == trivy-db:2 ]]; then limit=4m; fi
           for attempt in 1 2 3; do
