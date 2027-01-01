@@ -52,11 +52,17 @@ jobs:
           done
           echo "selected=$selected" >> "$GITHUB_OUTPUT"
           echo "WORK=$RUNNER_TEMP/trivy-transfer" >> "$GITHUB_ENV"
-      - name: Export and verify upstream OCI layout
+      - name: Compare upstream metadata and ACR labels before download
+        id: preflight
         if: steps.select.outputs.selected == 'true'
+        env:
+          ACR: ${{ secrets.ALIYUN_REGISTRY }}
+          ACR_USER: ${{ secrets.ALIYUN_USER }}
+          ACR_PASSWORD: ${{ secrets.ALIYUN_PWD }}
         shell: bash
         run: |
           set -euo pipefail
+          set +x
           if ! command -v skopeo >/dev/null; then
             sudo apt-get -qq update
             sudo apt-get install -y -qq skopeo
@@ -66,27 +72,76 @@ jobs:
           tag=${SRC##*:}
           media=application/vnd.aquasec.trivy.db.layer.v1.tar+gzip
           if [[ "$tag" == 1 ]]; then media=application/vnd.aquasec.trivy.javadb.layer.v1.tar+gzip; fi
-          skopeo --command-timeout 5m inspect --retry-times 5 --raw "docker://$SRC" > upstream
+          # Only the manifest and, if needed, its small config. Never fetch a DB layer here.
+          retry_inspect() {
+            local output=$1 attempt
+            shift
+            for attempt in 1 2 3; do
+              if skopeo --command-timeout 5m inspect --retry-times 0 --raw "$@" > "$output"; then return 0; fi
+              if [[ $attempt == 3 ]]; then return 1; fi
+              sleep $((attempt * 15))
+            done
+          }
+          retry_inspect upstream "docker://$SRC"
           jq -e --arg media "$media" '(.layers|length)==1 and .layers[0].mediaType==$media' upstream >/dev/null
           digest="sha256:$(sha256sum upstream | cut -d' ' -f1)"
-          skopeo --command-timeout 8m copy --retry-times 5 --preserve-digests "docker://${SRC%:*}@$digest" "oci:oci:$tag"
-          cmp upstream "oci/blobs/sha256/${digest#sha256:}"
-          jq -e --arg digest "$digest" '.manifests[0].digest==$digest' oci/index.json >/dev/null
           created=$(jq -r '.annotations["org.opencontainers.image.created"] // empty' upstream)
           if [[ -z "$created" ]]; then
-            config=$(jq -r '.config.digest' upstream)
-            created=$(jq -r '.created // empty' "oci/blobs/sha256/${config#sha256:}")
+            retry_inspect upstream-config --config "docker://${SRC%:*}@$digest"
+            created=$(jq -r '.created // empty' upstream-config)
           fi
-          echo "$SRC verified $digest ($media)"
+          [[ -n "$created" ]] || { echo "::error::Missing OCI creation time"; exit 1; }
+          created=$(date -u -d "$created" +%FT%TZ)
+          echo "$SRC upstream $digest created=$created"
+          export DOCKER_CONFIG="$WORK/docker-config"
+          err="$WORK/inspect.err"
+          trap 'rm -rf -- "$DOCKER_CONFIG"; rm -f -- "$err"' EXIT
+          mkdir -m 700 "$DOCKER_CONFIG"
+          printf '%s' "$ACR_PASSWORD" | docker login "$ACR" -u "$ACR_USER" --password-stdin
+          unset ACR_PASSWORD ACR_USER
+          name=${SRC##*/}
+          dest="$ACR/$NS/${name%:*}-oci-bundle:${name##*:}"
+          if config=$(skopeo inspect --authfile "$DOCKER_CONFIG/config.json" --config "docker://$dest" 2>"$err"); then
+            labels=$(jq -ce '.config.Labels // {}' <<<"$config")
+          elif [[ ${ALLOW_FIRST_PUBLISH:-false} == true ]] && grep -Eiq '(^|[^[:alnum:]_])MANIFEST_UNKNOWN([^[:alnum:]_]|$)|: manifest unknown(:|$)' "$err"; then
+            labels='{}'
+          else
+            echo "::error::ACR inspection failed"
+            exit 1
+          fi
+          unset config
+          if jq -e --arg s "$SRC" --arg d "$digest" --arg t "$created" \
+            '.["sec.oci.source"]==$s and .["sec.oci.digest"]==$d and .["sec.oci.created"]==$t' \
+            <<<"$labels" >/dev/null; then
+            echo "up_to_date: $name ($digest) before payload download"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "OCI_DIGEST=$digest" >> "$GITHUB_ENV"
+          echo "OCI_CREATED=$created" >> "$GITHUB_ENV"
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+      - name: Export and verify upstream OCI layout
+        if: steps.select.outputs.selected == 'true' && steps.preflight.outputs.skip == 'false'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          tag=${SRC##*:}
+          digest=$OCI_DIGEST
+          for attempt in 1 2 3; do
+            if skopeo --command-timeout 8m copy --retry-times 0 --preserve-digests "docker://${SRC%:*}@$digest" "oci:oci:$tag"; then break; fi
+            if [[ $attempt == 3 ]]; then exit 1; fi
+            sleep $((attempt * 15))
+          done
+          cmp upstream "oci/blobs/sha256/${digest#sha256:}"
+          jq -e --arg digest "$digest" '.manifests[0].digest==$digest' oci/index.json >/dev/null
+          echo "$SRC verified $digest"
           # Small standard Docker layers permit parallel transfer and bounded retries.
           tar -cf - oci | split -b 32M -d -a 4 - parts/part-
           echo 'FROM scratch' > Dockerfile
           for part in parts/part-*; do printf 'COPY %s /%s\n' "$part" "$part" >> Dockerfile; done
-          echo "OCI_DIGEST=$digest" >> "$GITHUB_ENV"
-          [[ -n "$created" ]] || { echo "::error::Missing OCI creation time"; exit 1; }
-          echo "OCI_CREATED=$(date -u -d "$created" +%FT%TZ)" >> "$GITHUB_ENV"
       - name: Push standard Docker transport image
-        if: steps.select.outputs.selected == 'true'
+        if: steps.select.outputs.selected == 'true' && steps.preflight.outputs.skip == 'false'
         env:
           ACR: ${{ secrets.ALIYUN_REGISTRY }}
           ACR_USER: ${{ secrets.ALIYUN_USER }}
@@ -97,28 +152,13 @@ jobs:
           set +x
           cd "$WORK"
           export DOCKER_CONFIG="$WORK/docker-config"
+          err="$WORK/inspect.err"
+          trap 'rm -rf -- "$DOCKER_CONFIG"; rm -f -- "$err"' EXIT
           mkdir -m 700 "$DOCKER_CONFIG"
-          err=$(mktemp)
-          trap 'rm -rf "$DOCKER_CONFIG" "$err"' EXIT
           printf '%s' "$ACR_PASSWORD" | docker login "$ACR" -u "$ACR_USER" --password-stdin
           unset ACR_PASSWORD ACR_USER
           name=${SRC##*/}
           dest="$ACR/$NS/${name%:*}-oci-bundle:${name##*:}"
-          if config=$(skopeo inspect --authfile "$DOCKER_CONFIG/config.json" --config "docker://$dest" 2>"$err"); then
-            labels=$(jq -ce '.config.Labels // {}' <<<"$config")
-          elif [[ ${ALLOW_FIRST_PUBLISH:-false} == true ]] && grep -Eiq 'MANIFEST_UNKNOWN|manifest unknown' "$err"; then
-            labels='{}'
-          else
-            echo "::error::ACR inspection failed"
-            exit 1
-          fi
-          unset config
-          if jq -e --arg s "$SRC" --arg d "$OCI_DIGEST" --arg t "$OCI_CREATED" \
-            '.["sec.oci.source"]==$s and .["sec.oci.digest"]==$d and .["sec.oci.created"]==$t' \
-            <<<"$labels" >/dev/null; then
-            echo "up_to_date: $name ($OCI_DIGEST)"
-            exit 0
-          fi
           printf '*\n!parts/\n!parts/*\n!Dockerfile\n' > .dockerignore
           limit=12m
           if [[ "$name" == trivy-db:2 ]]; then limit=4m; fi
